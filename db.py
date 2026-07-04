@@ -30,6 +30,8 @@ The database path is read from the DB_PATH environment variable at call time
 functions are called.
 """
 
+from __future__ import annotations
+
 import os
 import sqlite3
 from contextlib import contextmanager

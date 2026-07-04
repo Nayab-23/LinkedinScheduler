@@ -10,6 +10,8 @@ Examples
     python3 outreach.py run --max-pages 1 --limit 5
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json

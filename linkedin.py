@@ -19,6 +19,8 @@ LINKEDIN_PASSWORD -- account password
 COOKIES_PATH      -- path to the JSON cookie file (default: cookies.json)
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
