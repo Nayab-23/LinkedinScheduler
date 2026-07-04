@@ -20,11 +20,11 @@ import argparse
 import sys
 from datetime import datetime, timezone
 
-from dotenv import load_dotenv
+from env_loader import load_env
 
-load_dotenv()  # must run before queue._db_path() reads DB_PATH from env
+load_env()  # must run before db._db_path() reads DB_PATH from env
 
-from queue import add_message, init_db  # noqa: E402
+from db import add_message, init_db  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Datetime parsing

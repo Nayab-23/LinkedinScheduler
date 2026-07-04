@@ -16,9 +16,9 @@ import asyncio
 import logging
 import sys
 
-from dotenv import load_dotenv
+from env_loader import load_env
 
-load_dotenv()  # must run before linkedin reads LINKEDIN_EMAIL / LINKEDIN_PASSWORD
+load_env()  # must run before linkedin reads LINKEDIN_EMAIL / LINKEDIN_PASSWORD
 
 from linkedin import save_session  # noqa: E402
 

@@ -1,154 +1,235 @@
-# LinkedIn DM Scheduler
+# LinkedIn Outreach Automation
 
-Automatically sends LinkedIn direct messages at scheduled times.
-Uses Playwright for browser automation, APScheduler for the job loop, and SQLite for the message queue.
+This project is becoming a user-facing LinkedIn outreach product.
+
+It now has two layers:
+
+1. A Next.js dashboard for campaign setup, targeting, prospect review, and sending controls.
+2. A Python/Playwright worker for LinkedIn search, session capture, and connection invites.
+
+The current primary workflow is:
+
+1. Configure the campaign in the web dashboard.
+2. Review target companies, seniority, function, location, and invite copy.
+3. Discover prospects through the worker.
+4. Approve/reject prospects in the review queue.
+5. Send approved LinkedIn connection invites with a company-personalized note.
+
+The older scheduled-DM workflow is still present in `add_message.py` and `main.py`.
 
 ---
 
-## Project structure
+## Project Structure
 
 ```
 .
-├── main.py           # Scheduler — polls the queue every 60 s and sends due messages
-├── save_session.py   # One-time login script — run this before main.py
-├── add_message.py    # CLI — add a new scheduled DM to the queue
-├── linkedin.py       # Playwright helpers: save_session(), send_dm()
-├── queue.py          # SQLite queue: init_db(), add_message(), get_due_messages(), mark_status()
+├── app/              # Next.js product dashboard
+├── package.json      # Vercel/frontend scripts
+├── outreach.py       # Discover prospects and send connection invites
+├── save_session.py   # One-time LinkedIn login; writes cookies to COOKIES_PATH
+├── linkedin.py       # Playwright helpers for search, invites, DMs, and inbox scraping
+├── db.py             # SQLite tables for outreach targets, scheduled DMs, conversations, drafts
+├── main.py           # Legacy scheduler for due DMs and inbox draft generation
+├── add_message.py    # Legacy CLI for scheduled DMs
 ├── requirements.txt
-├── .env.example      # Template — copy to .env and fill in your credentials
-└── .gitignore        # Excludes .env, cookies.json, scheduler.db
+├── .env.example
+└── .gitignore
 ```
-
----
-
-## Prerequisites
-
-- Python 3.11 or newer
-- A LinkedIn account
-- Only 1st-degree connections can receive DMs
 
 ---
 
 ## Setup
 
-### 1. Install Python dependencies
+### 1. Install Web App Dependencies
 
 ```bash
-pip install -r requirements.txt
+npm install
 ```
 
-### 2. Install the Playwright browser
+### 2. Run The Dashboard
 
 ```bash
-playwright install chromium
+npm run dev
 ```
 
-### 3. Configure environment variables
+Open the URL printed by Next.js, usually `http://localhost:3000`.
+
+The dashboard lets a user:
+
+- connect/check LinkedIn session status
+- select target companies
+- tune role, location, and business-area filters
+- edit the invite message with a 300-character preview
+- discover prospects
+- approve/reject prospects
+- cap invite sending per run
+- see activity and send status
+
+The dashboard is wired to the worker through Next API routes:
+
+- `POST /api/connect-linkedin` — capture a LinkedIn session (`save_session.py`).
+- `GET /api/session-status` — report whether a saved cookie file exists.
+- `POST /api/discover` — run `outreach.py discover` for the selected companies.
+- `GET /api/prospects` — read discovered targets back from the database.
+- `PATCH /api/prospects` — persist approve/reject decisions.
+- `POST /api/send` — send invites to approved targets via `outreach.py send`.
+
+Prospects and their statuses live in the worker's SQLite database (the single
+source of truth); campaign configuration (companies, filters, cap, template)
+is persisted in browser local storage. For a multi-user production deployment,
+replace SQLite with Postgres through Supabase, Neon, or another hosted database.
+
+### 3. Install Worker Dependencies
+
+Use a virtual environment. The API runner (`scripts/run-python.mjs`) automatically
+prefers `.venv/bin/python`, and recent Python builds (e.g. Homebrew's) refuse a
+global `pip install` under PEP 668.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m playwright install chromium
+```
+
+### 4. Configure Worker Environment
 
 ```bash
 cp .env.example .env
 ```
 
-Open `.env` and fill in your details:
+Fill in:
 
 ```dotenv
 LINKEDIN_EMAIL=your_email@example.com
 LINKEDIN_PASSWORD=your_password_here
 COOKIES_PATH=cookies.json
 DB_PATH=scheduler.db
+MAX_INVITES_PER_RUN=5
 ```
 
-> **Security note:** `.env` and `cookies.json` are listed in `.gitignore` and will never be committed. Do not share these files.
-
-### 4. Log in and save your session (run once)
+### 5. Save LinkedIn Session
 
 ```bash
-python save_session.py
+python3 save_session.py
 ```
 
-A real browser window opens. LinkedIn is loaded and your credentials are filled in automatically. If LinkedIn shows a CAPTCHA or a two-factor authentication prompt, complete it manually in the browser — the script waits up to 30 seconds. Once the feed loads, the session cookies are written to `cookies.json` and the browser closes.
-
-> Re-run `save_session.py` any time `main.py` logs a `CRITICAL` "Session expired" message.
+A browser opens for LinkedIn login. Complete CAPTCHA or 2FA manually if LinkedIn asks. Cookies are saved to `cookies.json`.
 
 ---
 
-## Scheduling a message
+## Vercel Deployment Shape
 
-Use `add_message.py` to queue a DM. All times are interpreted as **UTC**.
+Deploy the Next.js dashboard to Vercel.
+
+Do not run long-lived LinkedIn browser automation directly inside Vercel serverless routes. Use Vercel for the user product and run the Python/Playwright worker separately on Railway, Render, Fly.io, a VPS, or a local machine.
+
+Recommended production architecture:
+
+```text
+Vercel dashboard
+  -> hosted Postgres database
+  -> background worker queue
+  -> Python Playwright worker
+  -> LinkedIn
+```
+
+The dashboard in `app/` is ready for Vercel as a frontend, and its actions are
+wired to the API routes above. The remaining production step is running the
+Python/Playwright worker on a non-serverless host and pointing those routes at a
+durable database instead of local SQLite.
+
+---
+
+## Target Outreach
+
+Target companies are supplied by the user. There is no built-in demo company
+list and no placeholder people.
+
+The invite note is:
+
+```text
+Hey, I'm Saksham from SJSU! We're continuing our consulting program this Spring through the Marketing Association and would love to see if [Company] is open to being a client. We've worked with Tesla, LinkedIn, Adobe & more. Happy to share details!
+```
+
+### Discover Prospects
 
 ```bash
-python add_message.py \
+python3 outreach.py discover --companies "Acme AI,Bay Robotics" --max-pages 1
+```
+
+Or use a text file with one company per line:
+
+```bash
+python3 outreach.py discover --companies-file companies.txt --max-pages 1
+```
+
+This searches LinkedIn people results and inserts matching profiles into `outreach_targets` with status `pending`.
+
+### Check Queue Counts
+
+```bash
+python3 outreach.py status
+```
+
+### Inspect / Update Targets (used by the dashboard)
+
+```bash
+python3 outreach.py export                       # print all targets as JSON
+python3 outreach.py set-status --id 12 --status approved
+```
+
+The dashboard approves prospects (status `approved`) before sending. `send`
+defaults to `pending` targets for CLI use; pass `--status approved` to match the
+dashboard's send button:
+
+```bash
+python3 outreach.py send --status approved --limit 5
+```
+
+### Dry Run Sending
+
+```bash
+python3 outreach.py send --limit 5 --dry-run
+```
+
+### Send Connection Invites
+
+```bash
+python3 outreach.py send --limit 5
+```
+
+Or discover and send in one run:
+
+```bash
+python3 outreach.py run --companies-file companies.txt --max-pages 1 --limit 5
+```
+
+`MAX_INVITES_PER_RUN` defaults the send cap. The script also waits 20-45 seconds between successful invite attempts.
+
+---
+
+## Legacy Scheduled DMs
+
+Queue a DM:
+
+```bash
+python3 add_message.py \
     --recipient "https://www.linkedin.com/in/johndoe/" \
-    --message   "Hey, great to connect!" \
-    --send_at   "2024-03-15 09:30:00"
+    --message "Hey, great to connect!" \
+    --send_at "2026-07-10 09:30:00"
 ```
 
-Accepted `--send_at` formats:
-
-| Format | Example |
-|--------|---------|
-| `YYYY-MM-DD HH:MM:SS` | `2024-03-15 09:30:00` |
-| `YYYY-MM-DD HH:MM` | `2024-03-15 09:30` |
-| `YYYY-MM-DDTHH:MM:SS` | `2024-03-15T09:30:00` |
-| `YYYY-MM-DDTHH:MM` | `2024-03-15T09:30` |
-
-On success you will see:
-
-```
-  Message queued successfully!
-
-  ID         : 1
-  Recipient  : https://www.linkedin.com/in/johndoe/
-  Send at    : 2024-03-15 09:30:00 UTC  (in 2 days 4 hours 15 minutes)
-  Message    : Hey, great to connect!
-```
-
----
-
-## Running the scheduler
+Run the scheduler:
 
 ```bash
-python main.py
-```
-
-The scheduler:
-1. Validates all required environment variables and exits immediately if any are missing.
-2. Creates `scheduler.db` (if it does not exist).
-3. Fires an initial poll right away, then polls every **60 seconds**.
-4. For each due message: opens a headless browser, sends the DM, marks the row `sent` or `failed`.
-5. Runs until you press **Ctrl-C** or send `SIGTERM`.
-
-Sample log output:
-
-```
-2024-03-15 09:29:00  INFO      scheduler — Initialising database at 'scheduler.db'.
-2024-03-15 09:29:00  INFO      scheduler — Database ready.
-2024-03-15 09:29:00  INFO      scheduler — Scheduler started (account: you@example.com, poll interval: 60s). Press Ctrl-C to stop.
-2024-03-15 09:29:00  INFO      scheduler — Polling for due messages…
-2024-03-15 09:29:00  INFO      scheduler — No messages due — nothing to send.
-2024-03-15 09:30:00  INFO      scheduler — Polling for due messages…
-2024-03-15 09:30:00  INFO      scheduler — 1 message(s) due.
-2024-03-15 09:30:00  INFO      scheduler — [id=1] Sending to 'https://www.linkedin.com/in/johndoe/' (scheduled 2024-03-15T09:30:00+00:00)…
-2024-03-15 09:30:08  INFO      linkedin  — DM sent to https://www.linkedin.com/in/johndoe/
-2024-03-15 09:30:08  INFO      scheduler — [id=1] Sent successfully.
+python3 main.py
 ```
 
 ---
 
-## Troubleshooting
+## Notes
 
-| Symptom | Fix |
-|---------|-----|
-| `CRITICAL Session expired` in logs | Run `python save_session.py` again to refresh cookies |
-| `login_failed.png` created | Check credentials in `.env`; look at the screenshot for CAPTCHA or 2FA |
-| `Message button not found` | Recipient may not be a 1st-degree connection |
-| `Missing required environment variable(s)` | Ensure `.env` exists and all four variables are set |
-| Playwright browser not found | Run `playwright install chromium` |
-
----
-
-## Security
-
-- Credentials are loaded exclusively via `python-dotenv` (`load_dotenv()`) — no file is ever opened or read directly.
-- `LINKEDIN_EMAIL`, `LINKEDIN_PASSWORD`, `cookies.json`, and `scheduler.db` are all excluded from version control via `.gitignore`.
-- The scheduler runs headlessly with no stored plaintext passwords at runtime — only session cookies are used after the initial login.
+- LinkedIn UI selectors can change. If discovery or sending starts failing, update selectors in `linkedin.py`.
+- Connection invites may be skipped if LinkedIn shows the profile is already pending, already connected, or no Connect action is available.
+- Keep outreach volume low and targeted. The default cap is intentionally conservative.
+- `.env`, `cookies.json`, and `scheduler.db` are ignored by git.

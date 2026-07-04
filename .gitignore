@@ -21,6 +21,12 @@ build/
 venv/
 env/
 
+# Node / Next.js
+node_modules/
+.next/
+out/
+npm-debug.log*
+
 # Playwright
 playwright-report/
 

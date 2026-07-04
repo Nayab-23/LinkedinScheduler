@@ -6,30 +6,44 @@ Usage
     python main.py
 
 On startup:
-  1. Loads .env via python-dotenv (must happen before anything reads env vars).
+  1. Loads .env before anything reads env vars.
   2. Validates required environment variables and fails fast if any are missing.
-  3. Calls init_db() to create the scheduled_messages table if it doesn't exist.
+  3. Calls init_db() to create the scheduler/outreach tables if they don't exist.
   4. Starts an APScheduler AsyncIOScheduler that fires dispatch_due_messages()
-     every 60 seconds (and once immediately at launch).
+     every 60 seconds and poll_linkedin_inbox() every 8 minutes
+     (and runs both once immediately at launch).
   5. Runs until SIGINT (Ctrl-C) or SIGTERM, then shuts down cleanly.
 """
 
 # load_dotenv() MUST run before any os.environ reads, so it is the
 # very first statement after stdlib imports.
 import asyncio
+import json
 import logging
 import os
 import signal
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 
-from dotenv import load_dotenv
+from openai import AsyncOpenAI
 
-load_dotenv()  # populate os.environ from .env before anything else
+from env_loader import load_env
+
+load_env()  # populate os.environ from .env before anything else
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler  # noqa: E402
 
-from linkedin import SessionExpiredError, send_dm  # noqa: E402
-from queue import get_due_messages, init_db, mark_status  # noqa: E402
+from linkedin import SessionExpiredError, poll_inbox, send_dm  # noqa: E402
+from db import (  # noqa: E402
+    get_conversation,
+    get_conversations_needing_draft,
+    get_due_messages,
+    init_db,
+    mark_status,
+    save_draft,
+    upsert_conversation,
+)
 
 # ---------------------------------------------------------------------------
 # Logging — timestamps on every line via %(asctime)s
@@ -49,6 +63,9 @@ logger = logging.getLogger("scheduler")
 
 # Seconds between each poll for due messages.
 POLL_INTERVAL: int = 60
+INBOX_POLL_INTERVAL_MINUTES: int = 8
+DEFAULT_OPENAI_MODEL: str = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+DEFAULT_PERSONALITY_PATH = Path(os.environ.get("PERSONALITY_MD_PATH", "/home/pi/personality.md"))
 
 _REQUIRED_ENV_VARS = ("LINKEDIN_EMAIL", "LINKEDIN_PASSWORD", "COOKIES_PATH", "DB_PATH")
 
@@ -125,6 +142,134 @@ async def dispatch_due_messages() -> None:
             )
 
 
+async def generate_draft(conversation_id: str) -> None:
+    """
+    Generate and persist an AI draft reply for a LinkedIn conversation.
+    """
+    logger.info("Generating draft for conversation '%s'…", conversation_id)
+
+    conversation = get_conversation(conversation_id)
+    if conversation is None:
+        raise ValueError(f"Conversation '{conversation_id}' was not found.")
+
+    thread_json_raw = conversation["thread_json"] or "[]"
+    try:
+        thread_data = json.loads(thread_json_raw)
+        thread_json_formatted = json.dumps(thread_data, indent=2, ensure_ascii=False)
+    except json.JSONDecodeError:
+        logger.warning(
+            "Conversation '%s' has invalid thread_json; sending raw string to OpenAI.",
+            conversation_id,
+        )
+        thread_json_formatted = thread_json_raw
+
+    personality_md_content = ""
+    try:
+        personality_md_content = DEFAULT_PERSONALITY_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        logger.warning(
+            "Personality file not found at '%s'; proceeding with empty personality context.",
+            DEFAULT_PERSONALITY_PATH,
+        )
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise EnvironmentError("OPENAI_API_KEY is not set.")
+
+    system_prompt = (
+        "You are drafting a LinkedIn reply on behalf of Nayab. "
+        "Here is his personality and background for context — use it to make the reply "
+        "sound natural and like him, but keep replies concise and human. "
+        "Do not mention you are an AI. Here is his profile: "
+        f"{personality_md_content}"
+    )
+    user_prompt = (
+        "Here is the full LinkedIn conversation thread:\n"
+        f"{thread_json_formatted}\n\n"
+        "Draft a short, natural reply to the most recent message. "
+        "Be conversational. Do not use filler phrases like 'Great question!' or "
+        "'Absolutely!'. Match the tone of the conversation."
+    )
+
+    client = AsyncOpenAI(api_key=api_key)
+    response = await client.chat.completions.create(
+        model=DEFAULT_OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    )
+    draft_text = (response.choices[0].message.content or "").strip()
+    if not draft_text:
+        raise RuntimeError(f"OpenAI returned an empty draft for conversation '{conversation_id}'.")
+
+    generated_at = datetime.now(timezone.utc).isoformat()
+    draft_id = save_draft(
+        conversation_id=conversation_id,
+        draft_text=draft_text,
+        generated_at=generated_at,
+        tone="professional",
+    )
+    logger.info(
+        "Saved draft %d for conversation '%s' using model '%s'.",
+        draft_id,
+        conversation_id,
+        DEFAULT_OPENAI_MODEL,
+    )
+
+
+async def poll_linkedin_inbox() -> None:
+    """
+    Scrape visible LinkedIn inbox threads, persist any new/changed
+    conversations, and trigger draft generation for rows flagged as
+    needs_draft = 1.
+    """
+    logger.info("Polling LinkedIn inbox for new conversations…")
+
+    try:
+        threads = await poll_inbox()
+    except SessionExpiredError as exc:
+        logger.critical(
+            "LinkedIn inbox polling aborted because the saved session expired. "
+            "Run save_session() to refresh cookies. Detail: %s",
+            exc,
+        )
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.error("LinkedIn inbox poll failed: %s", exc)
+        return
+
+    updated_count = 0
+    for thread in threads:
+        conversation_id = thread["conversation_id"]
+        changed = upsert_conversation(
+            conversation_id=conversation_id,
+            contact_name=thread.get("contact_name"),
+            contact_profile_url=thread.get("contact_profile_url"),
+            last_message_text=thread.get("last_message_text"),
+            last_message_time=thread.get("last_message_time"),
+            thread_json=json.dumps(thread.get("thread", [])),
+        )
+        if changed:
+            updated_count += 1
+
+    logger.info(
+        "LinkedIn inbox poll complete: %d thread(s) scraped, %d flagged for draft generation.",
+        len(threads),
+        updated_count,
+    )
+
+    for conversation_id in get_conversations_needing_draft():
+        try:
+            await generate_draft(conversation_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Draft generation failed for conversation '%s': %s",
+                conversation_id,
+                exc,
+            )
+
+
 # ---------------------------------------------------------------------------
 # Scheduler setup
 # ---------------------------------------------------------------------------
@@ -140,6 +285,16 @@ def _build_scheduler() -> AsyncIOScheduler:
         max_instances=1,       # never run two dispatches in parallel
         coalesce=True,         # skip accumulated missed fires, run once
         misfire_grace_time=30,
+    )
+    scheduler.add_job(
+        poll_linkedin_inbox,
+        trigger="interval",
+        minutes=INBOX_POLL_INTERVAL_MINUTES,
+        id="poll_linkedin_inbox",
+        name="Poll LinkedIn inbox",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=60,
     )
     return scheduler
 
@@ -164,14 +319,16 @@ async def main() -> None:
     scheduler = _build_scheduler()
     scheduler.start()
     logger.info(
-        "Scheduler started (account: %s, poll interval: %ds). "
+        "Scheduler started (account: %s, message poll: %ds, inbox poll: %dmin). "
         "Press Ctrl-C to stop.",
         email_hint,
         POLL_INTERVAL,
+        INBOX_POLL_INTERVAL_MINUTES,
     )
 
-    # ── 4. Immediate first dispatch so we don't wait a full interval ──────
+    # ── 4. Immediate first runs so we don't wait a full interval ──────────
     await dispatch_due_messages()
+    await poll_linkedin_inbox()
 
     # ── 5. Block until SIGINT / SIGTERM ───────────────────────────────────
     stop_event = asyncio.Event()
