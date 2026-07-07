@@ -5,6 +5,9 @@ cookies.json
 # Database
 scheduler.db
 
+# Local outreach logs
+outreach_spreadsheet.csv
+
 # Python
 __pycache__/
 *.py[cod]

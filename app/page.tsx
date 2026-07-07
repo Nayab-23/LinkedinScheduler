@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Link2,
   Loader2,
+  Mail,
   Plus,
   RefreshCw,
   Search,
@@ -18,6 +19,7 @@ import { useEffect, useMemo, useState } from "react";
 type ProspectStatus = "approved" | "pending" | "rejected" | "sent" | "failed" | "skipped";
 type SessionStatus = "not_connected" | "connected" | "expired";
 type RunState = "idle" | "discovering" | "sending" | "paused";
+type SendChannel = "invite" | "inmail";
 
 type Prospect = {
   id: number;
@@ -44,6 +46,7 @@ const locationFilters = ["San Francisco", "San Jose", "Palo Alto", "Bay Area"];
 
 const defaultTemplate =
   "Hey, I'm Saksham from SJSU! We're continuing our consulting program this Spring through the Marketing Association and would love to see if {{company}} is open to being a client. We've worked with Tesla, LinkedIn, Adobe & more. Happy to share details!";
+const defaultInmailSubject = "Quick question for {{company}}";
 
 const storageKey = "outreach-console-state-v3";
 
@@ -101,6 +104,8 @@ export default function OutreachConsole() {
   const [selectedAreas, setSelectedAreas] = useState<string[]>(areaFilters);
   const [selectedLocations, setSelectedLocations] = useState<string[]>(locationFilters);
   const [dailyCap, setDailyCap] = useState(5);
+  const [sendChannel, setSendChannel] = useState<SendChannel>("invite");
+  const [inmailSubject, setInmailSubject] = useState(defaultInmailSubject);
   const [template, setTemplate] = useState(defaultTemplate);
   const [prospects, setProspects] = useState<Prospect[]>([]);
   const [activity, setActivity] = useState<string[]>([
@@ -123,6 +128,8 @@ export default function OutreachConsole() {
         selectedAreas?: string[];
         selectedLocations?: string[];
         dailyCap?: number;
+        sendChannel?: SendChannel;
+        inmailSubject?: string;
         template?: string;
         prospects?: Prospect[];
         activity?: string[];
@@ -147,6 +154,10 @@ export default function OutreachConsole() {
       if (typeof parsed.dailyCap === "number" && Number.isFinite(parsed.dailyCap)) {
         setDailyCap(parsed.dailyCap);
       }
+      if (parsed.sendChannel === "invite" || parsed.sendChannel === "inmail") {
+        setSendChannel(parsed.sendChannel);
+      }
+      if (typeof parsed.inmailSubject === "string") setInmailSubject(parsed.inmailSubject);
       if (typeof parsed.template === "string") setTemplate(parsed.template);
       const savedActivity = stringArray(parsed.activity);
       if (savedActivity) setActivity(savedActivity);
@@ -168,6 +179,8 @@ export default function OutreachConsole() {
         selectedAreas,
         selectedLocations,
         dailyCap,
+        sendChannel,
+        inmailSubject,
         template,
         activity,
       }),
@@ -179,6 +192,8 @@ export default function OutreachConsole() {
     selectedAreas,
     selectedLocations,
     dailyCap,
+    sendChannel,
+    inmailSubject,
     template,
     activity,
     hydrated,
@@ -350,6 +365,7 @@ export default function OutreachConsole() {
         body: JSON.stringify({
           companies: selectedCompanies,
           maxPages: 1,
+          messageTemplate: template,
         }),
       });
       const payload = (await response.json()) as { ok?: boolean; message?: string };
@@ -369,21 +385,27 @@ export default function OutreachConsole() {
   async function sendInvites() {
     if (!approvedReady || busyAction !== null) return;
     const sendCount = Math.min(approvedReady, dailyCap);
+    const label = sendChannel === "inmail" ? "Premium message" : "invite";
+    const pluralLabel = sendChannel === "inmail" ? "Premium messages" : "invites";
     setRunState("sending");
     setBusyAction("send");
-    logActivity(`Sending ${sendCount} ${sendCount === 1 ? "invite" : "invites"}…`);
+    logActivity(`Sending ${sendCount} ${sendCount === 1 ? label : pluralLabel}…`);
     try {
       const response = await fetch("/api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ limit: sendCount }),
+        body: JSON.stringify({
+          limit: sendCount,
+          channel: sendChannel,
+          subjectTemplate: inmailSubject,
+        }),
       });
       const payload = (await response.json()) as { ok?: boolean; message?: string };
       if (!response.ok || !payload.ok) {
         throw new Error(payload.message || "Sending didn't finish.");
       }
       await loadProspects();
-      logActivity("Done sending invites.");
+      logActivity(`Done sending ${pluralLabel}.`);
     } catch (error) {
       logActivity(error instanceof Error ? error.message : "Sending couldn't start.");
     } finally {
@@ -394,7 +416,14 @@ export default function OutreachConsole() {
 
   const previewCompany = selectedCompanies[0] || "the company";
   const renderedMessage = template.replace("{{company}}", previewCompany);
+  const renderedSubject = inmailSubject.replace("{{company}}", previewCompany);
+  const messageLimit = sendChannel === "inmail" ? 1900 : 300;
   const messageLength = renderedMessage.length;
+  const subjectLength = renderedSubject.length;
+  const messageOverLimit = messageLength > messageLimit;
+  const subjectOverLimit = sendChannel === "inmail" && subjectLength > 200;
+  const messageInvalid = !renderedMessage.trim() || messageOverLimit;
+  const subjectInvalid = sendChannel === "inmail" && (!renderedSubject.trim() || subjectOverLimit);
   const reviewable = prospects.length > 0;
 
   return (
@@ -526,7 +555,47 @@ export default function OutreachConsole() {
             <div className="divider" />
 
             <div className="field">
-              <label htmlFor="template">Your invite note</label>
+              <label>Send as</label>
+              <div className="segmented" role="group" aria-label="Send channel">
+                <button
+                  className={sendChannel === "invite" ? "active" : ""}
+                  onClick={() => setSendChannel("invite")}
+                  type="button"
+                >
+                  <Link2 size={15} /> Connection invite
+                </button>
+                <button
+                  className={sendChannel === "inmail" ? "active" : ""}
+                  onClick={() => setSendChannel("inmail")}
+                  type="button"
+                >
+                  <Mail size={15} /> Premium message
+                </button>
+              </div>
+            </div>
+
+            {sendChannel === "inmail" && (
+              <div className="field">
+                <label htmlFor="inmailSubject">Premium message subject</label>
+                <input
+                  id="inmailSubject"
+                  className="inputEl"
+                  value={inmailSubject}
+                  onChange={(event) => setInmailSubject(event.target.value)}
+                />
+                <div className="msgTools">
+                  <span className={subjectOverLimit ? "count over" : "count"}>{subjectLength}/200</span>
+                  <span className="muted small">
+                    Use <code>{"{{company}}"}</code> for company-specific subjects.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="field">
+              <label htmlFor="template">
+                {sendChannel === "inmail" ? "Premium message body" : "Your invite note"}
+              </label>
               <textarea
                 id="template"
                 className="textareaEl"
@@ -535,13 +604,16 @@ export default function OutreachConsole() {
                 onChange={(event) => setTemplate(event.target.value)}
               />
               <div className="msgTools">
-                <span className={messageLength > 300 ? "count over" : "count"}>{messageLength}/300</span>
+                <span className={messageOverLimit ? "count over" : "count"}>
+                  {messageLength}/{messageLimit}
+                </span>
                 <span className="muted small">
                   Type <code>{"{{company}}"}</code> and it&apos;s filled in for each company.
                 </span>
               </div>
               <div className="preview">
                 <div className="previewLabel">Preview for {previewCompany}</div>
+                {sendChannel === "inmail" && <strong>{renderedSubject}</strong>}
                 <p>{renderedMessage}</p>
               </div>
             </div>
@@ -553,7 +625,7 @@ export default function OutreachConsole() {
           <div className="cardHead">
             <span className="stepNum">3</span>
             <div>
-              <h2>Find people &amp; send invites</h2>
+              <h2>Find people &amp; send outreach</h2>
               <p>Search your companies, approve who you like, then send.</p>
             </div>
           </div>
@@ -578,7 +650,7 @@ export default function OutreachConsole() {
                 <Stat label="Found" value={prospects.length} />
                 <Stat label="To review" value={counts.pending} tone="amber" />
                 <Stat label="Approved" value={counts.approved} tone="green" />
-                <Stat label="Invites sent" value={counts.sent} tone="blue" />
+                <Stat label="Sent" value={counts.sent} tone="blue" />
               </div>
             )}
 
@@ -612,7 +684,9 @@ export default function OutreachConsole() {
             {approvedReady > 0 && (
               <div className="sendBar">
                 <div className="capField">
-                  <label htmlFor="dailyCap">Invites to send</label>
+                  <label htmlFor="dailyCap">
+                    {sendChannel === "inmail" ? "Messages to send" : "Invites to send"}
+                  </label>
                   <div className="stepper">
                     <button onClick={() => setDailyCap(Math.max(1, dailyCap - 1))} aria-label="Fewer">
                       −
@@ -635,11 +709,17 @@ export default function OutreachConsole() {
                 <button
                   className="btn primary big grow"
                   onClick={sendInvites}
-                  disabled={!connected || busy}
+                  disabled={!connected || busy || messageInvalid || subjectInvalid}
                 >
                   {busyAction === "send" ? <Loader2 className="spin" size={18} /> : <Send size={18} />}
                   Send {Math.min(approvedReady, dailyCap)}{" "}
-                  {Math.min(approvedReady, dailyCap) === 1 ? "invite" : "invites"}
+                  {sendChannel === "inmail"
+                    ? Math.min(approvedReady, dailyCap) === 1
+                      ? "message"
+                      : "messages"
+                    : Math.min(approvedReady, dailyCap) === 1
+                      ? "invite"
+                      : "invites"}
                 </button>
               </div>
             )}
@@ -656,7 +736,7 @@ export default function OutreachConsole() {
         </section>
 
         <p className="footNote">
-          Tip: invites go out one at a time with a short pause between each, so they look natural.
+          Tip: outreach goes out one at a time with a short pause between each, so it looks natural.
           A Chrome window opens while it works — that&apos;s normal.
         </p>
       </div>

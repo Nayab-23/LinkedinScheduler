@@ -76,8 +76,10 @@ The dashboard is wired to the worker through Next API routes:
 
 Prospects and their statuses live in the worker's SQLite database (the single
 source of truth); campaign configuration (companies, filters, cap, template)
-is persisted in browser local storage. For a multi-user production deployment,
-replace SQLite with Postgres through Supabase, Neon, or another hosted database.
+is persisted in browser local storage. Successful sends are also appended to
+`OUTREACH_SPREADSHEET_PATH` as a CSV with `Company Name`, `Person Name`, and
+`Who reached out` columns. For a multi-user production deployment, replace
+SQLite with Postgres through Supabase, Neon, or another hosted database.
 
 ### 3. Install Worker Dependencies
 
@@ -105,6 +107,11 @@ LINKEDIN_PASSWORD=your_password_here
 COOKIES_PATH=cookies.json
 DB_PATH=scheduler.db
 MAX_INVITES_PER_RUN=5
+WORKER_HEADLESS=false
+OUTREACH_SPREADSHEET_PATH=outreach_spreadsheet.csv
+OUTREACH_REACHED_OUT_BY=Saksham
+OUTREACH_SEND_CHANNEL=invite
+INMAIL_SUBJECT_TEMPLATE=Quick question for {{company}}
 ```
 
 ### 5. Save LinkedIn Session
@@ -145,7 +152,7 @@ durable database instead of local SQLite.
 Target companies are supplied by the user. There is no built-in demo company
 list and no placeholder people.
 
-The invite note is:
+The default outreach body is:
 
 ```text
 Hey, I'm Saksham from SJSU! We're continuing our consulting program this Spring through the Marketing Association and would love to see if [Company] is open to being a client. We've worked with Tesla, LinkedIn, Adobe & more. Happy to share details!
@@ -164,6 +171,8 @@ python3 outreach.py discover --companies-file companies.txt --max-pages 1
 ```
 
 This searches LinkedIn people results and inserts matching profiles into `outreach_targets` with status `pending`.
+The dashboard passes its edited message body into discovery; from the CLI you can
+do the same with `--message-template`.
 
 ### Check Queue Counts
 
@@ -186,6 +195,12 @@ dashboard's send button:
 python3 outreach.py send --status approved --limit 5
 ```
 
+To use Premium/InMail-style profile messages instead of connection invites:
+
+```bash
+python3 outreach.py send --status approved --limit 5 --channel inmail --subject-template "Quick question for {{company}}"
+```
+
 ### Dry Run Sending
 
 ```bash
@@ -204,7 +219,21 @@ Or discover and send in one run:
 python3 outreach.py run --companies-file companies.txt --max-pages 1 --limit 5
 ```
 
-`MAX_INVITES_PER_RUN` defaults the send cap. The script also waits 20-45 seconds between successful invite attempts.
+`MAX_INVITES_PER_RUN` defaults the send cap. The script reuses one authenticated
+LinkedIn worker page for the whole batch, then waits 20-45 seconds between
+successful send attempts. If `WORKER_HEADLESS=true`, the worker runs without a
+visible Chrome window, though LinkedIn may challenge headless sessions more
+aggressively. Premium/InMail sending uses LinkedIn's normal profile UI, so a
+target is marked `skipped` when LinkedIn does not show a Message/InMail action
+for that profile.
+
+After each successful send, `outreach.py` appends a row to the configured
+spreadsheet CSV:
+
+```text
+Company Name,Person Name,Who reached out
+Acme AI,Jane Smith,Saksham
+```
 
 ---
 

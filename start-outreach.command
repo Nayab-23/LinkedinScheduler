@@ -65,6 +65,11 @@ LINKEDIN_PASSWORD=$LI_PASS
 COOKIES_PATH=cookies.json
 DB_PATH=scheduler.db
 MAX_INVITES_PER_RUN=5
+WORKER_HEADLESS=false
+OUTREACH_SPREADSHEET_PATH=outreach_spreadsheet.csv
+OUTREACH_REACHED_OUT_BY=Saksham
+OUTREACH_SEND_CHANNEL=invite
+INMAIL_SUBJECT_TEMPLATE=Quick question for {{company}}
 EOF
   echo "Saved."
   echo

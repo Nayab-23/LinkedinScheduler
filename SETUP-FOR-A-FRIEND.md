@@ -35,11 +35,14 @@ tech-savvy friend to do them — they take a couple of minutes.
    and the status turns to **Connected**.
 3. **Add your companies**: paste company names in the "Add companies" box (one per
    line) and click **Add companies**.
-4. Click **Discover**. A Chrome window opens, finds matching people, and closes.
+4. Choose **Connection invite** or **Premium message**, then click **Discover**.
+   A Chrome window opens, finds matching people, and closes.
    They appear in the **Prospect Review** list.
 5. **Approve** the people you want (green ✓ on each row, or **Approve all**).
 6. Click **Send approved**. It sends each person a connection invite with your
    note, pausing 20–45 seconds between them.
+   - Every successful send is saved to `outreach_spreadsheet.csv` with company,
+     person, and `Saksham` as the sender.
 7. When you're finished, close the black Terminal window to shut it down.
 
 ---

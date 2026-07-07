@@ -812,6 +812,75 @@ async def send_dm(recipient_url: str, message: str) -> None:
             ) from exc
 
 
+async def send_connection_invite_on_page(page: Page, profile_url: str, note: str) -> str:
+    """Send a LinkedIn connection invite using an already-authenticated page.
+
+    Keeping the page open lets callers send a batch without opening a fresh
+    browser window or tab for every target.
+    """
+    if len(note) > 300:
+        raise ValueError("LinkedIn invite notes must be 300 characters or fewer.")
+
+    logger.info("Opening profile for connection invite: %s", profile_url)
+    await page.goto(profile_url, wait_until="domcontentloaded", timeout=30_000)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8_000)
+    except Exception:
+        pass
+
+    pending = page.get_by_role("button", name=re.compile(r"^(Pending|Requested)$", re.I)).first
+    try:
+        if await pending.count():
+            await pending.wait_for(state="visible", timeout=1_000)
+            return "skipped"
+    except Exception:
+        pass
+
+    connect_names = [
+        re.compile(r"^Connect$", re.I),
+        re.compile(r"^Invite .* to connect$", re.I),
+    ]
+    clicked_connect = await _click_first_visible_button(page, connect_names)
+    if not clicked_connect:
+        more_clicked = await _click_first_visible_button(page, [re.compile(r"^More$", re.I)])
+        if more_clicked:
+            clicked_connect = await _click_first_visible_button(page, connect_names)
+
+    if not clicked_connect:
+        return "skipped"
+
+    add_note_clicked = await _click_first_visible_button(
+        page,
+        [
+            re.compile(r"^Add a note$", re.I),
+            re.compile(r"^Add note$", re.I),
+        ],
+    )
+    if not add_note_clicked:
+        return "skipped"
+
+    note_box = page.locator("textarea[name='message'], textarea#custom-message").first
+    try:
+        await note_box.wait_for(state="visible", timeout=5_000)
+        await note_box.fill(note)
+    except Exception as exc:
+        raise RuntimeError(f"Could not fill connection note for '{profile_url}': {exc}") from exc
+
+    sent = await _click_first_visible_button(
+        page,
+        [
+            re.compile(r"^Send$", re.I),
+            re.compile(r"^Send invitation$", re.I),
+        ],
+    )
+    if not sent:
+        raise RuntimeError(f"Could not find enabled Send button for '{profile_url}'.")
+
+    await asyncio.sleep(random.uniform(1.0, 2.0))
+    logger.info("Connection invite sent to %s", profile_url)
+    return "sent"
+
+
 async def send_connection_invite(profile_url: str, note: str) -> str:
     """
     Send a LinkedIn connection invite with a note.
@@ -819,65 +888,155 @@ async def send_connection_invite(profile_url: str, note: str) -> str:
     Returns "sent" when LinkedIn accepts the invite and "skipped" when the
     profile is already connected/pending or no Connect action is available.
     """
-    if len(note) > 300:
-        raise ValueError("LinkedIn invite notes must be 300 characters or fewer.")
-
     async with _authenticated_page(headless=_worker_headless()) as page:
-        logger.info("Opening profile for connection invite: %s", profile_url)
-        await page.goto(profile_url, wait_until="domcontentloaded", timeout=30_000)
+        return await send_connection_invite_on_page(page, profile_url, note)
+
+
+async def _fill_first_visible(page: Page, selectors: list[str], value: str, timeout: int = 5_000) -> bool:
+    for selector in selectors:
+        locator = page.locator(selector).first
         try:
-            await page.wait_for_load_state("networkidle", timeout=8_000)
+            if not await locator.count():
+                continue
+            await locator.wait_for(state="visible", timeout=timeout)
+            await locator.fill(value)
+            return True
         except Exception:
-            pass
+            continue
+    return False
 
-        pending = page.get_by_role("button", name=re.compile(r"^(Pending|Requested)$", re.I)).first
+
+async def _fill_textbox_by_name(page: Page, names: list[re.Pattern[str]], value: str) -> bool:
+    for name in names:
+        textbox = page.get_by_role("textbox", name=name).first
         try:
-            if await pending.count():
-                await pending.wait_for(state="visible", timeout=1_000)
-                return "skipped"
+            if not await textbox.count():
+                continue
+            await textbox.wait_for(state="visible", timeout=2_000)
+            await textbox.fill(value)
+            return True
         except Exception:
-            pass
+            continue
+    return False
 
-        connect_names = [
-            re.compile(r"^Connect$", re.I),
-            re.compile(r"^Invite .* to connect$", re.I),
-        ]
-        clicked_connect = await _click_first_visible_button(page, connect_names)
-        if not clicked_connect:
-            more_clicked = await _click_first_visible_button(page, [re.compile(r"^More$", re.I)])
-            if more_clicked:
-                clicked_connect = await _click_first_visible_button(page, connect_names)
 
-        if not clicked_connect:
-            return "skipped"
+async def send_premium_message_on_page(
+    page: Page,
+    profile_url: str,
+    *,
+    subject: str,
+    body: str,
+) -> str:
+    """Send a Premium/InMail-style message from an already-authenticated page.
 
-        add_note_clicked = await _click_first_visible_button(
+    Returns "sent" when LinkedIn accepts the message and "skipped" when the
+    profile has no available Message/InMail action.
+    """
+    subject = subject.strip()
+    body = body.strip()
+    if not subject:
+        raise ValueError("InMail subject cannot be blank.")
+    if not body:
+        raise ValueError("InMail body cannot be blank.")
+    if len(subject) > 200:
+        raise ValueError("LinkedIn InMail subjects must be 200 characters or fewer.")
+    if len(body) > 1900:
+        raise ValueError("LinkedIn InMail bodies must be 1,900 characters or fewer.")
+
+    logger.info("Opening profile for Premium message: %s", profile_url)
+    await page.goto(profile_url, wait_until="domcontentloaded", timeout=30_000)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=8_000)
+    except Exception:
+        pass
+
+    message_names = [
+        re.compile(r"^Message$", re.I),
+        re.compile(r"^InMail$", re.I),
+        re.compile(r"^Send message$", re.I),
+        re.compile(r"^Message .*", re.I),
+    ]
+    clicked_message = await _click_first_visible_button(page, message_names)
+    if not clicked_message:
+        more_clicked = await _click_first_visible_button(page, [re.compile(r"^More$", re.I)])
+        if more_clicked:
+            clicked_message = await _click_first_visible_button(page, message_names)
+
+    if not clicked_message:
+        return "skipped"
+
+    subject_filled = await _fill_first_visible(
+        page,
+        [
+            "input[name='subject']",
+            "input[placeholder*='Subject']",
+            "input[aria-label*='Subject']",
+            "textarea[placeholder*='Subject']",
+            "textarea[aria-label*='Subject']",
+        ],
+        subject,
+    )
+    if not subject_filled:
+        subject_filled = await _fill_textbox_by_name(page, [re.compile(r"subject", re.I)], subject)
+
+    body_filled = await _fill_first_visible(
+        page,
+        [
+            "div.msg-form__contenteditable",
+            "div[contenteditable='true'][role='textbox']",
+            "div[contenteditable='true']",
+            "textarea[name='message']",
+            "textarea[aria-label*='message' i]",
+            "textarea[placeholder*='message' i]",
+        ],
+        body,
+    )
+    if not body_filled:
+        body_filled = await _fill_textbox_by_name(
             page,
             [
-                re.compile(r"^Add a note$", re.I),
-                re.compile(r"^Add note$", re.I),
+                re.compile(r"message", re.I),
+                re.compile(r"write.*message", re.I),
+                re.compile(r"type.*message", re.I),
             ],
+            body,
         )
-        if not add_note_clicked:
-            return "skipped"
 
-        note_box = page.locator("textarea[name='message'], textarea#custom-message").first
-        try:
-            await note_box.wait_for(state="visible", timeout=5_000)
-            await note_box.fill(note)
-        except Exception as exc:
-            raise RuntimeError(f"Could not fill connection note for '{profile_url}': {exc}") from exc
+    if not body_filled:
+        raise RuntimeError(f"Could not find the message body field for '{profile_url}'.")
 
-        sent = await _click_first_visible_button(
+    if not subject_filled:
+        logger.info("No InMail subject field was visible for %s; sending message body only.", profile_url)
+
+    sent = await _click_first_visible_button(
+        page,
+        [
+            re.compile(r"^Send$", re.I),
+            re.compile(r"^Send message$", re.I),
+            re.compile(r"^Send InMail$", re.I),
+        ],
+    )
+    if not sent:
+        raise RuntimeError(f"Could not find enabled Send button for '{profile_url}'.")
+
+    await asyncio.sleep(random.uniform(1.0, 2.0))
+    logger.info("Premium message sent to %s", profile_url)
+    return "sent"
+
+
+async def send_premium_message(profile_url: str, *, subject: str, body: str) -> str:
+    """Send a Premium/InMail-style message with a standalone browser context."""
+    async with _authenticated_page(headless=_worker_headless()) as page:
+        return await send_premium_message_on_page(
             page,
-            [
-                re.compile(r"^Send$", re.I),
-                re.compile(r"^Send invitation$", re.I),
-            ],
+            profile_url,
+            subject=subject,
+            body=body,
         )
-        if not sent:
-            raise RuntimeError(f"Could not find enabled Send button for '{profile_url}'.")
 
-        await asyncio.sleep(random.uniform(1.0, 2.0))
-        logger.info("Connection invite sent to %s", profile_url)
-        return "sent"
+
+@asynccontextmanager
+async def authenticated_worker_page() -> AsyncIterator[Page]:
+    """Yield one authenticated worker page for a batch operation."""
+    async with _authenticated_page(headless=_worker_headless()) as page:
+        yield page

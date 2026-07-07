@@ -33,6 +33,7 @@ from db import (  # noqa: E402
     outreach_counts_by_status,
     upsert_outreach_target,
 )
+from spreadsheet_logger import append_outreach_send  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -104,6 +105,7 @@ SEARCH_PATTERNS = (
     "{company} campus partnerships director San Francisco Bay Area",
     "{company} marketing San Jose Palo Alto director",
 )
+DEFAULT_INMAIL_SUBJECT_TEMPLATE = "Quick question for {company}"
 
 
 def _validate_env() -> None:
@@ -141,15 +143,34 @@ def _candidate_matches(company: str, candidate: dict[str, str | None]) -> bool:
     return True
 
 
-def _invite_message(company: str) -> str:
-    message = (
-        f"Hey, I'm Saksham from SJSU! We're continuing our consulting program this Spring "
-        f"through the Marketing Association and would love to see if {company} is open to "
-        "being a client. We've worked with Tesla, LinkedIn, Adobe & more. Happy to share details!"
-    )
-    if len(message) > 300:
-        raise ValueError(f"Invite message for {company} is too long for LinkedIn.")
+def _outreach_message(company: str, template: str | None = None) -> str:
+    if template:
+        message = _render_company_template(template, company).strip()
+    else:
+        message = (
+            f"Hey, I'm Saksham from SJSU! We're continuing our consulting program this Spring "
+            f"through the Marketing Association and would love to see if {company} is open to "
+            "being a client. We've worked with Tesla, LinkedIn, Adobe & more. Happy to share details!"
+        )
+    if not message:
+        raise ValueError(f"Outreach message for {company} is empty.")
+    if len(message) > 1900:
+        raise ValueError(f"Outreach message for {company} is too long for LinkedIn InMail.")
     return message
+
+
+def _render_company_template(template: str, company: str) -> str:
+    return template.replace("{{company}}", company).replace("{company}", company)
+
+
+def _inmail_subject(company: str, subject_template: str | None = None) -> str:
+    template = subject_template or os.environ.get("INMAIL_SUBJECT_TEMPLATE", DEFAULT_INMAIL_SUBJECT_TEMPLATE)
+    subject = _render_company_template(template, company).strip()
+    if not subject:
+        raise ValueError("INMAIL_SUBJECT_TEMPLATE rendered an empty subject.")
+    if len(subject) > 200:
+        raise ValueError(f"InMail subject for {company} is too long for LinkedIn.")
+    return subject
 
 
 def _queries_for(company: str) -> list[str]:
@@ -178,7 +199,7 @@ def _parse_companies(raw: str | None, file_path: str | None) -> list[str]:
     return companies
 
 
-async def discover(companies: list[str], max_pages: int) -> int:
+async def discover(companies: list[str], max_pages: int, message_template: str | None = None) -> int:
     from linkedin import search_people  # imported lazily so DB-only commands avoid Playwright
 
     init_db()
@@ -188,7 +209,7 @@ async def discover(companies: list[str], max_pages: int) -> int:
     inserted_count = 0
 
     for company in companies:
-        invite_message = _invite_message(company)
+        invite_message = _outreach_message(company, message_template)
         for query in _queries_for(company):
             candidates = await search_people(query, max_pages=max_pages)
             matched = 0
@@ -218,11 +239,22 @@ async def discover(companies: list[str], max_pages: int) -> int:
     return inserted_count
 
 
-async def send(limit: int, dry_run: bool, status: str = "pending") -> dict[str, int]:
+async def send(
+    limit: int,
+    dry_run: bool,
+    status: str = "pending",
+    channel: str = "invite",
+    subject_template: str | None = None,
+) -> dict[str, int]:
     from linkedin import (  # imported lazily so DB-only commands avoid Playwright
         SessionExpiredError,
-        send_connection_invite,
+        authenticated_worker_page,
+        send_connection_invite_on_page,
+        send_premium_message_on_page,
     )
+
+    if channel not in {"invite", "inmail"}:
+        raise ValueError("channel must be one of: invite, inmail.")
 
     init_db()
     targets = get_outreach_targets_by_status(status, limit)
@@ -236,22 +268,64 @@ async def send(limit: int, dry_run: bool, status: str = "pending") -> dict[str, 
         label = target["name"] or profile_url
 
         if dry_run:
-            logger.info("[dry-run] Would invite %s at %s", label, profile_url)
+            logger.info("[dry-run] Would send %s to %s at %s", channel, label, profile_url)
             continue
 
-        try:
-            result = await send_connection_invite(profile_url, note)
-            mark_outreach_status(target_id, result)
-            counts[result] += 1
-            logger.info("[%s] %s — %s", result, target["company"], label)
-            await asyncio.sleep(random.uniform(20.0, 45.0))
-        except SessionExpiredError as exc:
-            logger.critical("Session expired. Run save_session.py again. Detail: %s", exc)
-            break
-        except Exception as exc:  # noqa: BLE001
-            mark_outreach_status(target_id, "failed", str(exc)[:500])
-            counts["failed"] += 1
-            logger.error("[failed] %s — %s: %s", target["company"], label, exc)
+    if dry_run or not targets:
+        return counts
+
+    try:
+        page_context = authenticated_worker_page()
+        async with page_context as page:
+            for target in targets:
+                target_id = int(target["id"])
+                profile_url = str(target["profile_url"])
+                note = str(target["invite_message"])
+                label = target["name"] or profile_url
+
+                try:
+                    if channel == "inmail":
+                        result = await send_premium_message_on_page(
+                            page,
+                            profile_url,
+                            subject=_inmail_subject(str(target["company"]), subject_template),
+                            body=note,
+                        )
+                    else:
+                        result = await send_connection_invite_on_page(page, profile_url, note)
+                    mark_outreach_status(target_id, result)
+                    counts[result] += 1
+                    logger.info("[%s] %s — %s", result, target["company"], label)
+
+                    if result == "sent":
+                        try:
+                            append_outreach_send(
+                                company_name=str(target["company"]),
+                                person_name=target["name"],
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            mark_outreach_status(
+                                target_id,
+                                result,
+                                f"Spreadsheet update failed: {str(exc)[:450]}",
+                            )
+                            logger.error(
+                                "Spreadsheet update failed for %s — %s: %s",
+                                target["company"],
+                                label,
+                                exc,
+                            )
+
+                    await asyncio.sleep(random.uniform(20.0, 45.0))
+                except SessionExpiredError as exc:
+                    logger.critical("Session expired. Run save_session.py again. Detail: %s", exc)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    mark_outreach_status(target_id, "failed", str(exc)[:500])
+                    counts["failed"] += 1
+                    logger.error("[failed] %s — %s: %s", target["company"], label, exc)
+    except SessionExpiredError as exc:
+        logger.critical("Session expired. Run save_session.py again. Detail: %s", exc)
 
     return counts
 
@@ -299,6 +373,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--companies-file",
         help="Path to a text file with one company name per line.",
     )
+    discover_parser.add_argument(
+        "--message-template",
+        help="Outreach message body template. Use {{company}} or {company} for company substitution.",
+    )
 
     send_parser = subparsers.add_parser("send", help="Send pending connection invites.")
     send_parser.add_argument(
@@ -311,6 +389,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--status",
         default="pending",
         help="Only send targets in this status (default: pending; the dashboard uses approved).",
+    )
+    send_parser.add_argument(
+        "--channel",
+        choices=("invite", "inmail"),
+        default=os.environ.get("OUTREACH_SEND_CHANNEL", "invite"),
+        help="Send channel: connection invite or Premium/InMail message.",
+    )
+    send_parser.add_argument(
+        "--subject-template",
+        help="Premium/InMail subject template. Use {{company}} or {company} for company substitution.",
     )
     send_parser.add_argument("--dry-run", action="store_true")
 
@@ -325,10 +413,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to a text file with one company name per line.",
     )
     run_parser.add_argument(
+        "--message-template",
+        help="Outreach message body template. Use {{company}} or {company} for company substitution.",
+    )
+    run_parser.add_argument(
         "--limit",
         type=int,
         default=int(os.environ.get("MAX_INVITES_PER_RUN", "5")),
         help="Maximum invites to send after discovery.",
+    )
+    run_parser.add_argument(
+        "--channel",
+        choices=("invite", "inmail"),
+        default=os.environ.get("OUTREACH_SEND_CHANNEL", "invite"),
+        help="Send channel after discovery.",
+    )
+    run_parser.add_argument(
+        "--subject-template",
+        help="Premium/InMail subject template. Use {{company}} or {company} for company substitution.",
     )
     run_parser.add_argument("--dry-run", action="store_true")
 
@@ -355,14 +457,33 @@ async def _main_async(args: argparse.Namespace) -> None:
 
     if args.command == "discover":
         companies = _parse_companies(args.companies, args.companies_file)
-        await discover(companies=companies, max_pages=args.max_pages)
+        await discover(
+            companies=companies,
+            max_pages=args.max_pages,
+            message_template=args.message_template,
+        )
     elif args.command == "send":
-        counts = await send(limit=args.limit, dry_run=args.dry_run, status=args.status)
+        counts = await send(
+            limit=args.limit,
+            dry_run=args.dry_run,
+            status=args.status,
+            channel=args.channel,
+            subject_template=args.subject_template,
+        )
         logger.info("Send complete: %s", counts)
     elif args.command == "run":
         companies = _parse_companies(args.companies, args.companies_file)
-        await discover(companies=companies, max_pages=args.max_pages)
-        counts = await send(limit=args.limit, dry_run=args.dry_run)
+        await discover(
+            companies=companies,
+            max_pages=args.max_pages,
+            message_template=args.message_template,
+        )
+        counts = await send(
+            limit=args.limit,
+            dry_run=args.dry_run,
+            channel=args.channel,
+            subject_template=args.subject_template,
+        )
         logger.info("Run complete: %s", counts)
     elif args.command == "status":
         print_status()

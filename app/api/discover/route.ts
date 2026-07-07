@@ -6,12 +6,14 @@ export const runtime = "nodejs";
 type Payload = {
   companies?: string[];
   maxPages?: number;
+  messageTemplate?: string;
 };
 
 export async function POST(request: Request) {
   const payload = (await request.json().catch(() => ({}))) as Payload;
   const companies = (payload.companies || []).map((company) => company.trim()).filter(Boolean);
   const maxPages = Number.isFinite(payload.maxPages) ? Number(payload.maxPages) : 1;
+  const messageTemplate = typeof payload.messageTemplate === "string" ? payload.messageTemplate.trim() : "";
 
   if (companies.length === 0) {
     return NextResponse.json(
@@ -22,17 +24,22 @@ export async function POST(request: Request) {
 
   return new Promise<Response>((resolve) => {
     const runner = ["scripts", "run-python.mjs"].join("/");
+    const args = [
+      runner,
+      ["outreach.py"].join(""),
+      ["discover"].join(""),
+      "--companies",
+      companies.join(","),
+      "--max-pages",
+      String(maxPages),
+    ];
+    if (messageTemplate) {
+      args.push("--message-template", messageTemplate);
+    }
+
     const child = spawn(
       "node",
-      [
-        runner,
-        ["outreach.py"].join(""),
-        ["discover"].join(""),
-        "--companies",
-        companies.join(","),
-        "--max-pages",
-        String(maxPages),
-      ],
+      args,
       {
         cwd: process.cwd(),
         env: process.env,

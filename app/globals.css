@@ -376,13 +376,60 @@ code {
   background: #fbfdfa;
 }
 
+.inputEl {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  padding: 0 13px;
+  color: var(--ink);
+  background: #fbfdfa;
+}
+
 .textareaEl:focus {
+  outline: 3px solid rgba(31, 138, 95, 0.15);
+  border-color: var(--accent);
+}
+
+.inputEl:focus {
   outline: 3px solid rgba(31, 138, 95, 0.15);
   border-color: var(--accent);
 }
 
 .field .btn {
   justify-self: start;
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fbfdfa;
+}
+
+.segmented button {
+  min-height: 44px;
+  border: 0;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.segmented button:last-child {
+  border-right: 0;
+}
+
+.segmented button.active {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
 }
 
 .muted {
@@ -536,6 +583,12 @@ code {
   margin: 0;
   line-height: 1.5;
   font-size: 14.5px;
+}
+
+.preview strong {
+  display: block;
+  margin-bottom: 7px;
+  font-size: 14px;
 }
 
 /* ---------- Notice ---------- */
