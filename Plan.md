@@ -5,7 +5,8 @@ Build a user-facing outreach product for a consultant/recruiting workflow:
 
 - Target companies and people in the Bay Area
 - Focus on leadership roles
-- Focus on functions like Marketing, PR, Communications, HR, Business Tech, and university partnerships
+- Focus on functions like Marketing, GTM/Go-to-Market, Growth, Revenue, PR,
+  Communications, HR, Business Tech, and university partnerships
 - Use LinkedIn connection invites with a custom note
 - Provide a smooth UI/UX that someone else can use from Vercel
 
@@ -34,7 +35,8 @@ The intended targeting rules are:
 - Companies: the customer supplies a list, not synthetic examples
 - Location: Bay Area and nearby locations
 - Seniority: Manager, Senior Manager, Director, VP
-- Functions: Marketing, PR, Communications, HR, Business Tech
+- Functions: Marketing, GTM/Go-to-Market, Growth, Revenue, PR,
+  Communications, HR, Business Tech
 - Partnerships: especially university-related roles
 
 ## Important Constraint
@@ -225,4 +227,3 @@ Then open the port printed in the terminal.
 - Keep the environment variable contract explicit
 - Keep the connection/login flow visible and logged
 - Prefer practical, low-friction UX over extra screens
-

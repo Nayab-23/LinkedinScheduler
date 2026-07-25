@@ -39,6 +39,9 @@ const areaFilters = [
   "Communications",
   "HR",
   "Business Tech",
+  "GTM / Go-to-Market",
+  "Growth",
+  "Revenue",
   "Partnerships",
   "Universities",
 ];
@@ -524,7 +527,8 @@ export default function OutreachConsole() {
             )}
 
             <p className="targetNote">
-              We look for <strong>marketing, PR, communications, HR and partnerships leaders</strong> in the{" "}
+              We look for{" "}
+              <strong>marketing, GTM, growth, revenue, communications, HR and partnerships leaders</strong> in the{" "}
               <strong>San Francisco Bay Area</strong>.
             </p>
 
