@@ -58,7 +58,7 @@ The dashboard lets a user:
 
 - connect/check LinkedIn session status
 - select target companies
-- tune role, location, and business-area filters
+- tune role, location, and business-area filters, including GTM, growth, and revenue
 - edit the invite message with a 300-character preview
 - discover prospects
 - approve/reject prospects
